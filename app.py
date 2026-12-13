@@ -9,10 +9,21 @@ Compatible with the Psilocyber Portable client (src/js/portable.js):
 
 Metering mirrors src/lib/users.lua: weekly bytes reset on Monday 00:00
 (local time), keyed by the `sid` cookie (guest bucket when absent),
-1 GiB/week by default. In-memory only: counters reset on restart.
+1 GiB/week by default.
+
+Persistence: set the BUCKET_URL secret and metering survives restarts:
+  s3://bucket/prefix          AWS S3 (AWS_* secrets; BUCKET_ENDPOINT for
+                              R2/MinIO/etc.)
+  gs://bucket/prefix          Google Cloud Storage (GOOGLE_ACCESS_TOKEN secret)
+  hf://buckets/ns/bucket/...  Hugging Face Bucket (HFAK... AWS_* secrets)
+  file:///path                local dir, for testing/self-hosting
+Without BUCKET_URL the store is in-memory only.
 """
 
 import base64
+import hashlib
+import hmac
+import json
 import os
 import secrets
 import threading
@@ -20,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
 from flask import Flask, Response, jsonify, request
 
@@ -33,6 +44,211 @@ LIMIT = int(os.environ.get("WEEKLY_LIMIT_BYTES", str(1024 ** 3)))  # 1 GiB
 # sid -> {"bytes": int, "all_time": int, "week_start": int}
 _store = {}
 _lock = threading.Lock()
+
+# --- Bucket persistence (optional, via the BUCKET_URL secret) ----------------
+# BUCKET_URL = s3://bucket/prefix | https://host/bucket/prefix | file:///path
+# AWS_* env vars supply SigV4 credentials for S3-compatible stores.
+BUCKET_URL = os.environ.get("BUCKET_URL", "").strip()
+BUCKET_KEY = "metering.json"
+_save_lock = threading.Lock()
+_dirty = False
+_last_save = 0.0
+SAVE_MIN_INTERVAL = 2.0  # seconds; also flushed on shutdown via atexit
+
+
+def _bucket_parts():
+    """(bucket, prefix) for s3://bucket/prefix and https://host/bucket/prefix."""
+    p = urllib.parse.urlparse(BUCKET_URL)
+    if p.scheme == "s3":
+        return p.netloc, p.path.strip("/")
+    if p.scheme in ("http", "https"):
+        seg = p.path.strip("/").split("/", 1)
+        return seg[0], (seg[1] if len(seg) > 1 else "")
+    return None, ""
+
+
+def _gcs_parts():
+    """(bucket, prefix) for gs://bucket/prefix (JSON API + bearer token)."""
+    p = urllib.parse.urlparse(BUCKET_URL)
+    return p.netloc, p.path.strip("/")
+
+
+def _hf_parts():
+    """(namespace, bucket, prefix) for hf://buckets/<ns>/<bucket>/<prefix>."""
+    p = urllib.parse.urlparse(BUCKET_URL)
+    seg = p.path.strip("/").split("/")
+    # host is "buckets"; path = "<ns>/<bucket>/<prefix...>"
+    ns = seg[0] if seg and seg[0] else ""
+    bucket = seg[1] if len(seg) > 1 else ""
+    return ns, bucket, "/".join(seg[2:])
+
+
+def _sigv4(method, url, body=b"", region=None):
+    """Minimal AWS SigV4 signing for bucket GET/PUT (stdlib only)."""
+    from datetime import datetime as _dt
+    region = region or os.environ.get("AWS_REGION", "us-east-1")
+    ak, sk = os.environ.get("AWS_ACCESS_KEY_ID", ""), os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+    u = urllib.parse.urlparse(url)
+    now = _dt.now(timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {"host": u.netloc, "x-amz-content-sha256": payload_hash, "x-amz-date": amzdate}
+    if os.environ.get("AWS_SESSION_TOKEN"):
+        headers["x-amz-security-token"] = os.environ["AWS_SESSION_TOKEN"]
+    signed = ";".join(sorted(headers))
+    canon_headers = "".join(f"{k}:{headers[k].strip()}\n" for k in sorted(headers))
+    canon = "\n".join([method, u.path, u.query, canon_headers, signed, payload_hash])
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(canon.encode()).hexdigest()])
+
+    def _h(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+    k = _h(("AWS4" + sk).encode(), datestamp)
+    k = _h(k, region); k = _h(k, "s3"); k = _h(k, "aws4_request")
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, "
+                                 f"SignedHeaders={signed}, Signature={sig}")
+    return headers
+
+
+def _s3_url(endpoint, bucket, prefix):
+    key = f"{prefix}/{BUCKET_KEY}" if prefix else BUCKET_KEY
+    return f"{endpoint.rstrip('/')}/{bucket}/{urllib.parse.quote(key)}"
+
+
+def _bucket_backend():
+    """Resolve BUCKET_URL to (kind, get_fn, put_fn) — kind for logging only."""
+    p = urllib.parse.urlparse(BUCKET_URL)
+    if p.scheme == "file":
+        return "file"
+    if p.scheme in ("gs", "gcs"):
+        return "gcs"
+    if p.scheme == "hf":
+        return "hf"
+    return "s3"
+
+
+def _bucket_get():
+    if not BUCKET_URL:
+        return None
+    kind = _bucket_backend()
+    if kind == "file":
+        path = urllib.request.url2pathname(urllib.parse.urlparse(BUCKET_URL).path)
+        try:
+            with open(os.path.join(path, BUCKET_KEY), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+    if kind == "gcs":
+        bucket, prefix = _gcs_parts()
+        key = f"{prefix}/{BUCKET_KEY}" if prefix else BUCKET_KEY
+        url = ("https://storage.googleapis.com/download/storage/v1/b/"
+               f"{bucket}/o/{urllib.parse.quote(key, safe='')}?alt=media")
+        req = urllib.request.Request(url, method="GET", headers={
+            "Authorization": f"Bearer {os.environ.get('GOOGLE_ACCESS_TOKEN', '')}"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+    if kind == "hf":
+        ns, bucket, prefix = _hf_parts()
+        url = _s3_url(f"https://{ns}.s3.hf.co", bucket, prefix)
+        req = urllib.request.Request(url, headers=_sigv4("GET", url, region="us-east-1"), method="GET")
+    else:  # s3 / https endpoint
+        bucket, prefix = _bucket_parts()
+        endpoint = os.environ.get("BUCKET_ENDPOINT", "https://s3.amazonaws.com")
+        url = _s3_url(endpoint, bucket, prefix)
+        req = urllib.request.Request(url, headers=_sigv4("GET", url), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 403, 404):
+            return None
+        raise
+
+
+def _bucket_put(data):
+    kind = _bucket_backend()
+    if kind == "file":
+        path = urllib.request.url2pathname(urllib.parse.urlparse(BUCKET_URL).path)
+        os.makedirs(path, exist_ok=True)
+        tmp = os.path.join(path, BUCKET_KEY + ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(path, BUCKET_KEY))
+        return
+    if kind == "gcs":
+        bucket, prefix = _gcs_parts()
+        key = f"{prefix}/{BUCKET_KEY}" if prefix else BUCKET_KEY
+        url = ("https://storage.googleapis.com/upload/storage/v1/b/"
+               f"{bucket}/o?uploadType=media&name={urllib.parse.quote(key, safe='')}")
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "Authorization": f"Bearer {os.environ.get('GOOGLE_ACCESS_TOKEN', '')}",
+            "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
+        return
+    if kind == "hf":
+        ns, bucket, prefix = _hf_parts()
+        url = _s3_url(f"https://{ns}.s3.hf.co", bucket, prefix)
+        headers = _sigv4("PUT", url, data, region="us-east-1")
+    else:
+        bucket, prefix = _bucket_parts()
+        endpoint = os.environ.get("BUCKET_ENDPOINT", "https://s3.amazonaws.com")
+        url = _s3_url(endpoint, bucket, prefix)
+        headers = _sigv4("PUT", url, data)
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        r.read()
+
+
+def _persist(force=False):
+    global _dirty, _last_save
+    if not BUCKET_URL:
+        return
+    now = time.time()
+    with _save_lock:
+        if not _dirty or (not force and now - _last_save < SAVE_MIN_INTERVAL):
+            return
+        try:
+            with _lock:
+                data = json.dumps(_store).encode()
+            _bucket_put(data)
+            _dirty = False
+            _last_save = now
+        except Exception as e:  # keep serving; retry on next add
+            app.logger.warning("metering persist failed: %s", e)
+
+
+def _load_store():
+    if not BUCKET_URL:
+        return
+    try:
+        raw = _bucket_get()
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                _store.update(data)
+                app.logger.info("metering loaded %d bucket(s) from %s", len(data), BUCKET_URL)
+    except Exception as e:
+        app.logger.warning("metering load failed (starting empty): %s", e)
+
+
+_load_store()
+
+
+def _flush_on_exit():
+    _persist(force=True)
+
+
+import atexit
+atexit.register(_flush_on_exit)
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -64,6 +280,7 @@ def _get_usage(sid):
 
 
 def _add_bytes(sid, n):
+    global _dirty
     if n <= 0:
         return
     ws = monday_start()
@@ -74,6 +291,8 @@ def _add_bytes(sid, n):
             rec["week_start"] = ws
         rec["bytes"] += n
         rec["all_time"] += n
+        _dirty = True
+    _persist()  # throttled; no-op when BUCKET_URL is unset
 
 
 def _sid():
