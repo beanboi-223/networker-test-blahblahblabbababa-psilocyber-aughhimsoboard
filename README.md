@@ -14,6 +14,15 @@ In the Portable client set **base** = this server's URL, **proxy token** = `PROX
 | `USAGE_TOKEN` | *(empty = any)* | token segment for the usage endpoint — set in production |
 | `WEEKLY_LIMIT_BYTES` | `1073741824` | weekly allowance (bytes) |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | dev server bind (ignored under gunicorn) |
+| `BUCKET_URL` *(secret)* | *(unset = in-memory)* | persistent metering bucket: `s3://bucket/prefix`, `gs://bucket/prefix`, `hf://buckets/<ns>/<bucket>/<prefix>`, or `file:///path` |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` *(secrets)* | | credentials for `s3://` (and HF's `HFAK…` S3 credentials) |
+| `AWS_REGION` | `us-east-1` | S3 signing region (HF gateway is always `us-east-1`) |
+| `BUCKET_ENDPOINT` | `https://s3.amazonaws.com` | custom S3 endpoint (R2/MinIO/…) |
+| `GOOGLE_ACCESS_TOKEN` *(secret)* | | OAuth bearer token for `gs://` buckets |
+
+Metering persists as a single `metering.json` object in the bucket (loaded at
+startup, saved throttled + on shutdown), so usage is continuous across restarts
+and deploys. Weekly rollover still resets weekly bytes; `all_time` never resets.
 
 ## Run
 
