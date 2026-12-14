@@ -8,8 +8,16 @@ Compatible with the Psilocyber Portable client (src/js/portable.js):
              "logged_in","week_start","fast_mode"}
 
 Metering mirrors src/lib/users.lua: weekly bytes reset on Monday 00:00
-(local time), keyed by the `sid` cookie (guest bucket when absent),
-1 GiB/week by default.
+(local time), 1 GiB/week by default.
+
+Metering is keyed on the client (IP + User-Agent fingerprint), NOT on a
+cookie. Why: the Portable client polls this usage endpoint with
+`credentials: 'omit'` and loads proxied pages inside a cross-site iframe,
+where SameSite=Lax cookies are neither sent nor stored. Cookie keying made
+every proxied request land in a brand-new random bucket while usage always
+read the empty guest bucket (metering showed 0 forever). The fingerprint is
+available on both request types, so the numbers line up. No accounts here, so
+clients that share an IP *and* User-Agent share a weekly quota.
 
 Persistence: set the BUCKET_URL secret and metering survives restarts:
   s3://bucket/prefix          AWS S3 (AWS_* secrets; BUCKET_ENDPOINT for
@@ -41,7 +49,7 @@ PROXY_TOKEN = os.environ.get("PROXY_TOKEN", "")          # empty = accept any (d
 USAGE_TOKEN = os.environ.get("USAGE_TOKEN", "")
 LIMIT = int(os.environ.get("WEEKLY_LIMIT_BYTES", str(1024 ** 3)))  # 1 GiB
 
-# sid -> {"bytes": int, "all_time": int, "week_start": int}
+# client key (see client_key) -> {"bytes": int, "all_time": int, "week_start": int}
 _store = {}
 _lock = threading.Lock()
 
@@ -52,7 +60,8 @@ BUCKET_URL = os.environ.get("BUCKET_URL", "").strip()
 BUCKET_KEY = "metering.json"
 _save_lock = threading.Lock()
 _dirty = False
-_last_save = 0.0
+_saving = False
+_stop_writer = threading.Event()
 SAVE_MIN_INTERVAL = 2.0  # seconds; also flushed on shutdown via atexit
 
 
@@ -208,22 +217,32 @@ def _bucket_put(data):
         r.read()
 
 
-def _persist(force=False):
-    global _dirty, _last_save
-    if not BUCKET_URL:
+def _flush_once():
+    """Snapshot the store and write it to the bucket. Runs in the writer thread."""
+    global _dirty, _saving
+    if not BUCKET_URL or not _dirty:
         return
-    now = time.time()
     with _save_lock:
-        if not _dirty or (not force and now - _last_save < SAVE_MIN_INTERVAL):
+        if _saving or not _dirty:
             return
-        try:
-            with _lock:
-                data = json.dumps(_store).encode()
-            _bucket_put(data)
-            _dirty = False
-            _last_save = now
-        except Exception as e:  # keep serving; retry on next add
-            app.logger.warning("metering persist failed: %s", e)
+        with _lock:
+            snapshot = json.dumps(_store).encode()
+            _dirty = False  # anything added during the write re-sets this
+        _saving = True
+    try:
+        _bucket_put(snapshot)
+    except Exception as e:  # keep serving; the dirty flag is retried next tick
+        _dirty = True
+        app.logger.warning("metering persist failed: %s", e)
+    finally:
+        _saving = False
+
+
+def _writer_loop():
+    """Flush dirty counters every SAVE_MIN_INTERVAL, and once more on shutdown."""
+    while not _stop_writer.wait(SAVE_MIN_INTERVAL):
+        _flush_once()
+    _flush_once()
 
 
 def _load_store():
@@ -241,10 +260,19 @@ def _load_store():
 
 
 _load_store()
+_writer_thread = None
+if BUCKET_URL:
+    # One writer thread instead of a thread per save: counters hit the bucket
+    # within ~2s of the last metered body without stalling any response.
+    _writer_thread = threading.Thread(
+        target=_writer_loop, name="metering-writer", daemon=True)
+    _writer_thread.start()
 
 
 def _flush_on_exit():
-    _persist(force=True)
+    _stop_writer.set()
+    if _writer_thread is not None:
+        _writer_thread.join(timeout=20)  # the writer does one final flush
 
 
 import atexit
@@ -273,7 +301,9 @@ def _get_usage(sid):
     ws = monday_start()
     with _lock:
         rec = _store.setdefault(sid, {"bytes": 0, "all_time": 0, "week_start": ws})
-        if rec["week_start"] < ws:
+        rec.setdefault("bytes", 0)
+        rec.setdefault("all_time", 0)
+        if rec.get("week_start", ws) < ws:
             rec["bytes"] = 0
             rec["week_start"] = ws
         return dict(rec), ws
@@ -281,26 +311,46 @@ def _get_usage(sid):
 
 def _add_bytes(sid, n):
     global _dirty
-    if n <= 0:
+    if n is None or n <= 0:
         return
     ws = monday_start()
     with _lock:
         rec = _store.setdefault(sid, {"bytes": 0, "all_time": 0, "week_start": ws})
-        if rec["week_start"] < ws:
+        rec.setdefault("bytes", 0)
+        rec.setdefault("all_time", 0)
+        if rec.get("week_start", ws) < ws:
             rec["bytes"] = 0
             rec["week_start"] = ws
         rec["bytes"] += n
         rec["all_time"] += n
         _dirty = True
-    _persist()  # throttled; no-op when BUCKET_URL is unset
+    # The background writer flushes dirty counters within SAVE_MIN_INTERVAL.
 
 
-def _sid():
-    return request.cookies.get("sid") or "guest"
+def _client_ip():
+    """Best-effort client IP behind Cloudflare / Render / any reverse proxy."""
+    cf = request.headers.get("CF-Connecting-IP")
+    if cf:
+        return cf.strip()
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or ""
 
 
-def _usage_payload():
-    sid = _sid()
+def client_key():
+    """Stable per-client metering key: sha256(ip | user-agent).
+
+    Must not depend on cookies: the Portable client fetches usage with
+    `credentials: 'omit'` and runs proxied pages in a third-party iframe where
+    SameSite cookies are dropped. IP + UA is present on both request types.
+    """
+    seed = _client_ip() + "|" + request.headers.get("User-Agent", "")
+    return "u:" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _usage_payload(sid=None):
+    sid = sid or client_key()
     rec, ws = _get_usage(sid)
     used = rec["bytes"]
     return {
@@ -322,10 +372,6 @@ def _cors(resp):
         "Access-Control-Request-Headers", "*")
     resp.headers["Access-Control-Max-Age"] = "86400"
     return resp
-
-
-def _token_ok(expected):
-    return not expected or secrets.compare_digest(request.view_args["token"], expected)
 
 
 def b64url_decode(s):
@@ -355,7 +401,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # surface the redirect to the client (rewritten below)
 
 
-def _rewrite_location(loc, origin):
+def _rewrite_location(loc, origin, token):
     """Map an upstream redirect target back into the proxy namespace."""
     try:
         absolute = urllib.parse.urljoin(origin + "/", loc)
@@ -366,7 +412,7 @@ def _rewrite_location(loc, origin):
         path = p.path or "/"
         if p.query:
             path += "?" + p.query
-        return f"/psilocyber/m/{PROXY_TOKEN}/{b64url_encode(new_origin)}{path}"
+        return f"/psilocyber/m/{token}/{b64url_encode(new_origin)}{path}"
     except Exception:
         return loc
 
@@ -379,22 +425,26 @@ def _rewrite_location(loc, origin):
            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 def proxy(token, b64origin, subpath=""):
     if PROXY_TOKEN and not secrets.compare_digest(token, PROXY_TOKEN):
-        return jsonify(error="not found"), 404
-    if request.method == "OPTIONS" and not request.headers.get("Access-Control-Request-Method"):
+        return _cors(jsonify(error="not found")), 404
+    if request.method == "OPTIONS":
+        # Answer preflights (and plain OPTIONS) here: forwarding them upstream
+        # let origins reply 405, which fails the browser's CORS preflight and
+        # blocked cross-origin fetches through the proxy.
         return _cors(Response(status=204))
 
     try:
         origin = b64url_decode(b64origin).rstrip("/")
     except Exception:
-        return jsonify(error="bad origin"), 400
+        return _cors(jsonify(error="bad origin")), 400
     p = urllib.parse.urlparse(origin)
     if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password or p.path not in ("", "/"):
-        return jsonify(error="bad origin"), 400
+        return _cors(jsonify(error="bad origin")), 400
 
-    sid = request.cookies.get("sid") or secrets.token_hex(16)
-    new_sid = "sid" not in request.cookies
-    if _usage_payload()["remaining"] == 0:
-        return _cors(jsonify(error="bandwidth limit reached", **_usage_payload())), 429
+    # Same key the usage endpoint computes, so quota reads and writes agree.
+    sid = client_key()
+    usage = _usage_payload(sid)
+    if usage["remaining"] <= 0:
+        return _cors(jsonify(error="bandwidth limit reached", **usage)), 429
 
     target = origin + "/" + subpath
     if request.query_string:
@@ -411,7 +461,7 @@ def proxy(token, b64origin, subpath=""):
     except urllib.error.HTTPError as e:   # 4xx/5xx and (with NoRedirect) 3xx
         upstream = e
     except Exception as e:
-        return jsonify(error=f"upstream error: {e}"), 502
+        return _cors(jsonify(error=f"upstream error: {e}")), 502
 
     status = upstream.status if hasattr(upstream, "status") else upstream.getcode()
     resp_headers = []
@@ -420,32 +470,32 @@ def proxy(token, b64origin, subpath=""):
         if lk in STRIP_RESP:
             continue
         if lk == "location":
-            v = _rewrite_location(v, origin)
+            v = _rewrite_location(v, origin, token)
         resp_headers.append((k, v))
 
     def gen():
+        total = 0
         try:
             while True:
                 chunk = upstream.read(8192)
                 if not chunk:
                     break
-                _add_bytes(sid, len(chunk))
+                total += len(chunk)
                 yield chunk
         finally:
             upstream.close()
+            # Count once per response (index count, not cumulative), after the
+            # body is done, so a long stream does not thrash the store lock.
+            _add_bytes(sid, total)
 
     resp = Response(gen(), status=status, headers=resp_headers)
     resp.headers["Content-Security-Policy"] = "frame-ancestors *"
-    _cors(resp)
-    if new_sid:
-        resp.set_cookie("sid", sid, path="/", max_age=30 * 86400,
-                        samesite="Lax", httponly=True)
-    return resp
+    return _cors(resp)
 
 
 @app.errorhandler(404)
 def not_found(_):
-    return jsonify(error="not found"), 404
+    return _cors(jsonify(error="not found")), 404
 
 
 if __name__ == "__main__":
