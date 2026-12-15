@@ -10,14 +10,15 @@ Compatible with the Psilocyber Portable client (src/js/portable.js):
 Metering mirrors src/lib/users.lua: weekly bytes reset on Monday 00:00
 (local time), 1 GiB/week by default.
 
-Metering is keyed on the client (IP + User-Agent fingerprint), NOT on a
-cookie. Why: the Portable client polls this usage endpoint with
-`credentials: 'omit'` and loads proxied pages inside a cross-site iframe,
-where SameSite=Lax cookies are neither sent nor stored. Cookie keying made
-every proxied request land in a brand-new random bucket while usage always
-read the empty guest bucket (metering showed 0 forever). The fingerprint is
-available on both request types, so the numbers line up. No accounts here, so
-clients that share an IP *and* User-Agent share a weekly quota.
+Metering keyed on the client (IP + User-Agent fingerprint) because the
+Portable polls usage with `credentials: 'omit'` and loads proxied pages in a
+cross-site iframe where cookies are dropped. No accounts here, so clients
+sharing an IP *and* User-Agent share a weekly quota.
+
+Network boundary: only http(s) on ports 80/443/8080/8443 to public addresses
+(alternate IP spellings are canonicalized, then DNS results are checked).
+Caller cookies, Authorization, Origin, Referer and internal headers are never
+forwarded upstream. Unmappable redirects fail closed.
 
 Persistence: set the BUCKET_URL secret and metering survives restarts:
   s3://bucket/prefix          AWS S3 (AWS_* secrets; BUCKET_ENDPOINT for
@@ -31,9 +32,11 @@ Without BUCKET_URL the store is in-memory only.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import urllib.error
@@ -48,6 +51,96 @@ app = Flask(__name__)
 PROXY_TOKEN = os.environ.get("PROXY_TOKEN", "")          # empty = accept any (dev only is fine, tokens are the gate)
 USAGE_TOKEN = os.environ.get("USAGE_TOKEN", "")
 LIMIT = int(os.environ.get("WEEKLY_LIMIT_BYTES", str(1024 ** 3)))  # 1 GiB
+
+# --- Network boundary -------------------------------------------------------
+# Only ordinary web ports, and never an address in a private/reserved range.
+# This is deliberately stricter than "block 127.0.0.1": decimal/octal/hex
+# literals, IPv6 loopback/ULA/link-local and the cloud metadata address all
+# resolve to something we must not let a proxy URL reach.
+ALLOWED_PORTS = {80, 443, 8080, 8443}
+_BLOCKED_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+))
+# Headers a browser may legitimately send to an upstream site. Crucially this
+# excludes Cookie, Authorization, Origin, Referer and all internal X-P-*/X-Q-*
+# headers: the caller's app credentials must never be relayed to an arbitrary
+# host just because the URL is proxied.
+FORWARD_REQ_HEADERS = frozenset({
+    "accept", "accept-encoding", "accept-language", "cache-control",
+    "content-type", "if-match", "if-modified-since", "if-none-match",
+    "if-range", "if-unmodified-since", "pragma", "range",
+    "user-agent", "x-requested-with", "dnt",
+})
+
+
+def _ip_blocked(value):
+    try:
+        ip = ipaddress.ip_address(str(value).strip("[]"))
+    except ValueError:
+        return False
+    return any(ip in net for net in _BLOCKED_NETS)
+
+
+def _host_blocked(host):
+    """Catch alternate numeric host forms as well as plain literals."""
+    h = host.strip("[]").lower().rstrip(".")
+    if not h or h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        if _ip_blocked(h):
+            return True
+    except Exception:
+        pass
+    # ipaddress rejects decimal/octal/hex spellings, but resolvers accept them.
+    try:
+        if h.isdigit() and _ip_blocked(str(ipaddress.IPv4Address(int(h)))):
+            return True
+        if h.startswith("0x") and "." not in h and \
+                _ip_blocked(str(ipaddress.IPv4Address(int(h, 16)))):
+            return True
+        if len(h) > 1 and h[0] == "0" and all(c in "01234567" for c in h) and \
+                _ip_blocked(str(ipaddress.IPv4Address(int(h, 8)))):
+            return True
+        if h.count(".") == 3:
+            nums = []
+            for part in h.split("."):
+                if part.startswith("0x"):
+                    nums.append(int(part, 16))
+                elif len(part) > 1 and part.startswith("0"):
+                    nums.append(int(part, 8))
+                else:
+                    nums.append(int(part, 10))
+            if all(0 <= n <= 255 for n in nums) and \
+                    _ip_blocked(".".join(str(n) for n in nums)):
+                return True
+    except (ValueError, ipaddress.AddressValueError):
+        pass
+    return False
+
+
+def _check_target(p):
+    """Return an error string if this parsed URL must not be fetched."""
+    if p.username or p.password:
+        return "userinfo is not allowed in a proxy URL"
+    if _host_blocked(p.hostname or ""):
+        return "private or local address is blocked"
+    try:
+        port = p.port or (443 if p.scheme == "https" else 80)
+    except ValueError:
+        return "invalid port"
+    if port not in ALLOWED_PORTS:
+        return "port is not allowed"
+    try:
+        infos = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return None  # let urllib produce the normal 502 upstream error
+    for info in infos:
+        if _ip_blocked(info[4][0]):
+            return "host resolves to a private or local address"
+    return None
 
 # client key (see client_key) -> {"bytes": int, "all_time": int, "week_start": int}
 _store = {}
@@ -402,19 +495,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _rewrite_location(loc, origin, token):
-    """Map an upstream redirect target back into the proxy namespace."""
+    """Map an upstream redirect target back into the proxy namespace.
+
+    Fail closed: an unmappable Location must never be echoed to the browser,
+    or a malicious upstream can send the client to an arbitrary origin.
+    """
     try:
         absolute = urllib.parse.urljoin(origin + "/", loc)
         p = urllib.parse.urlparse(absolute)
         if p.scheme not in ("http", "https") or p.username or p.password:
-            return loc
+            return "/"
+        if _check_target(p):
+            return "/"
         new_origin = urllib.parse.urlunparse((p.scheme, p.netloc, "", "", "", ""))
         path = p.path or "/"
         if p.query:
             path += "?" + p.query
         return f"/psilocyber/m/{token}/{b64url_encode(new_origin)}{path}"
     except Exception:
-        return loc
+        return "/"
 
 
 @app.route("/psilocyber/m/<token>/<b64origin>/<path:subpath>",
@@ -439,6 +538,9 @@ def proxy(token, b64origin, subpath=""):
     p = urllib.parse.urlparse(origin)
     if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password or p.path not in ("", "/"):
         return _cors(jsonify(error="bad origin")), 400
+    blocked = _check_target(p)
+    if blocked:
+        return _cors(jsonify(error=blocked)), 403
 
     # Same key the usage endpoint computes, so quota reads and writes agree.
     sid = client_key()
@@ -451,7 +553,7 @@ def proxy(token, b64origin, subpath=""):
         target += "?" + request.query_string.decode("utf-8", "surrogateescape")
 
     headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in HOP_BY_HOP | {"host", "content-length"}}
+               if k.lower() in FORWARD_REQ_HEADERS}
     body = request.get_data() if request.method not in ("GET", "HEAD") else None
     req = urllib.request.Request(target, data=body, headers=headers, method=request.method)
     opener = urllib.request.build_opener(_NoRedirect)
