@@ -532,6 +532,30 @@ def rewrite_html_urls(body, origin, token):
     return _HTML_URL_ATTR.sub(sub, body)
 
 
+_CSS_URL = re.compile(
+    rb'(?P<k>(?:\burl\(\s*|@import\s+))(?P<q>["\']?)(?P<v>(?:https?://|/)[^"\')]+)(?P=q)',
+    re.IGNORECASE,
+)
+
+
+def rewrite_css_urls(body, origin, token):
+    """Rewrite absolute/root-relative url() and @import refs in proxied CSS.
+
+    CSS URL resolution happens in the browser's style engine, so the JS shim
+    cannot intercept it. Wikipedia's ResourceLoader stylesheets use
+    url(/static/...) and import /w/load.php?... — without this they resolve
+    against the proxy host and 404.
+    """
+    def sub(m):
+        k, q, v = m.group("k"), m.group("q"), m.group("v")
+        try:
+            new = _proxy_ref(v.decode("utf-8", "replace"), origin, token)
+        except Exception:
+            return m.group(0)
+        return k + q + new.encode("utf-8") + q
+    return _CSS_URL.sub(sub, body)
+
+
 _SHIM_TEMPLATE = """<script>
 (function(){
   var cfg = window.__PSILO_PROXY__ = {
@@ -727,23 +751,28 @@ def proxy(token, b64origin, subpath=""):
         resp_headers.append((k, v))
 
     is_html = (upstream.headers.get("Content-Type") or "").lower().startswith("text/html")
+    is_css = (upstream.headers.get("Content-Type") or "").lower().startswith("text/css")
 
     def gen():
         total = 0
-        buf = [] if is_html else None
+        buf = [] if (is_html or is_css) else None
         try:
             while True:
                 chunk = upstream.read(8192)
                 if not chunk:
                     break
                 total += len(chunk)
-                if is_html:
+                if is_html or is_css:
                     buf.append(chunk)
                 else:
                     yield chunk
-            if is_html:
-                body = rewrite_html_urls(b"".join(buf), origin, token)
-                body = inject_shim(body, origin, token)
+            if is_html or is_css:
+                body = b"".join(buf)
+                if is_html:
+                    body = rewrite_html_urls(body, origin, token)
+                    body = inject_shim(body, origin, token)
+                else:
+                    body = rewrite_css_urls(body, origin, token)
                 total = len(body)
                 yield body
         finally:
