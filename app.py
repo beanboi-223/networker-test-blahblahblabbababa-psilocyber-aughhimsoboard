@@ -49,10 +49,11 @@ from flask import Flask, Response, jsonify, request
 
 app = Flask(__name__)
 
-# Deployed-code fingerprint: proves a redeploy actually landed (curl -I /health).
+# Deployed-code fingerprint: hashes the FILE CONTENTS so a redeploy changes it
+# (hashing __file__ itself just hashes the path, which is constant on Render).
 import hashlib as _hashlib
-BUILD_FINGERPRINT = _hashlib.sha256(
-    __file__.encode("utf-8", "replace")).hexdigest()[:12]
+with open(__file__, "rb") as _f:
+    BUILD_FINGERPRINT = _hashlib.sha256(_f.read()).hexdigest()[:12]
 
 PROXY_TOKEN = os.environ.get("PROXY_TOKEN", "")          # empty = accept any (dev only is fine, tokens are the gate)
 USAGE_TOKEN = os.environ.get("USAGE_TOKEN", "")
@@ -385,6 +386,9 @@ HOP_BY_HOP = {
 STRIP_RESP = HOP_BY_HOP | {
     "x-frame-options",          # would block iframing
     "content-security-policy",  # dropped entirely; we frame-allow nothing back
+    "content-security-policy-report-only",  # upstream sites' Report-Only CSPs
+                                        # (YouTube/Wikipedia) log noisy
+                                        # violations for proxied URLs
     "content-length",           # we stream; length is re-derived by Flask/chunked
     # We rewrite HTML/CSS bodies, so upstream representation validators and
     # cache hints no longer describe what we send. Forwarding them causes
